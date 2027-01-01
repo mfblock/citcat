@@ -70,9 +70,51 @@ pub fn resolve_bindings(project: &Project, row: &serde_json::Map<String, serde_j
 }
 
 pub fn sanitize_filename(name: &str) -> String {
-    name.chars()
+    let safe = name
+        .chars()
         .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' })
-        .collect::<String>()
-        .trim_matches('_')
-        .to_string()
+        .collect::<String>();
+    let safe = safe.trim_matches('_');
+    // A name of only dots is a directory reference ("..": the parent), not a file name.
+    if safe.chars().all(|c| c == '.') {
+        safe.replace('.', "_")
+    } else {
+        safe.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_filename;
+    use std::path::{Component, Path};
+
+    #[test]
+    fn dot_only_names_stay_inside_the_output_folder() {
+        for name in [".", "..", "...", "_.._", "/..", "../"] {
+            let file = sanitize_filename(name);
+            let mut parts = Path::new(&file).components();
+            assert!(
+                matches!(parts.next(), Some(Component::Normal(_))) && parts.next().is_none(),
+                "{name:?} became {file:?}"
+            );
+            assert!(!file.chars().all(|c| c == '.'), "{name:?} became {file:?}");
+        }
+    }
+
+    #[test]
+    fn normal_names_are_unchanged() {
+        for (name, expected) in [
+            ("Alice", "Alice"),
+            ("Acme B.V.", "Acme_B.V."),
+            ("report.v2", "report.v2"),
+            (".hidden", ".hidden"),
+            ("..2026", "..2026"),
+            ("a/../b", "a_.._b"),
+            ("_draft_", "draft"),
+            ("Zoë 1", "Zoë_1"),
+            ("", ""),
+        ] {
+            assert_eq!(sanitize_filename(name), expected, "{name:?}");
+        }
+    }
 }

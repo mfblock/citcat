@@ -51,6 +51,22 @@ fn encode_file_base64(path: &str) -> Option<String> {
     Some(format!("data:{};base64,{}", mime, b64))
 }
 
+/// JSON that is safe to place inside a <script> block. `<` only ever occurs
+/// inside JSON strings, where `\u003c` means the same character, so neither
+/// `</script>` nor `<!--` can reach the HTML parser.
+fn script_json<T: serde::Serialize>(value: &T) -> Result<String, String> {
+    serde_json::to_string(value)
+        .map(|json| json.replace('<', "\\u003c"))
+        .map_err(|e| format!("JSON error: {}", e))
+}
+
+/// Text that is safe inside an HTML element such as <title>.
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 pub fn export_single_file(
     project: &Project,
     output_path: &str,
@@ -60,20 +76,18 @@ pub fn export_single_file(
     let mut project_clone = project.clone();
     project_clone.export_settings.autoplay = autoplay;
     project_clone.export_settings.loop_playback = loop_playback;
+    // The player never reads it, and a connection string can hold a password.
+    project_clone.data_source = None;
 
-    let project_json =
-        serde_json::to_string(&project_clone).map_err(|e| format!("JSON error: {}", e))?;
+    let project_json = script_json(&project_clone)?;
 
-    let asset_paths = collect_asset_paths(&project_clone);
-    let mut assets_json_entries = Vec::new();
-    for path in &asset_paths {
-        if let Some(data_uri) = encode_file_base64(path) {
-            let escaped_path = path.replace('\\', "\\\\").replace('"', "\\\"");
-            let escaped_uri = data_uri.replace('\\', "\\\\").replace('"', "\\\"");
-            assets_json_entries.push(format!("\"{}\":\"{}\"", escaped_path, escaped_uri));
+    let mut assets = serde_json::Map::new();
+    for path in collect_asset_paths(&project_clone) {
+        if let Some(data_uri) = encode_file_base64(&path) {
+            assets.insert(path, data_uri.into());
         }
     }
-    let assets_json = format!("{{{}}}", assets_json_entries.join(","));
+    let assets_json = script_json(&assets)?;
 
     let boot_line = if autoplay {
         "engine.play();".to_string()
@@ -110,7 +124,7 @@ pub fn export_single_file(
   </script>
 </body>
 </html>"#,
-        title = project_clone.meta.name,
+        title = escape_html(&project_clone.meta.name),
         width = project_clone.meta.width,
         height = project_clone.meta.height,
         runtime = RUNTIME_JS,
@@ -139,6 +153,8 @@ pub fn export_folder(
     let mut project_clone = project.clone();
     project_clone.export_settings.autoplay = autoplay;
     project_clone.export_settings.loop_playback = loop_playback;
+    // The player never reads it, and a connection string can hold a password.
+    project_clone.data_source = None;
 
     let asset_paths = collect_asset_paths(&project_clone);
     for path in &asset_paths {
@@ -201,7 +217,7 @@ pub fn export_folder(
   </script>
 </body>
 </html>"#,
-        title = project_clone.meta.name,
+        title = escape_html(&project_clone.meta.name),
         width = project_clone.meta.width,
         height = project_clone.meta.height,
         boot = boot_line,
@@ -256,5 +272,134 @@ mod tests {
         assert!(index.contains("engine.play()"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_exports_do_not_contain_the_data_source() {
+        use crate::model::{DataSource, DataSourceType};
+
+        let mut project = Project::new("Data source", 640, 480, 30);
+        project.data_source = Some(DataSource {
+            source_type: DataSourceType::Postgres,
+            connection: "postgres://demo:FAKE-PASSWORD-123@db.example.invalid/shop".into(),
+            table: "private_customers".into(),
+            preview_row: 0,
+        });
+        // Batch export hands the exporter a resolved copy of the project.
+        let resolved = crate::export::resolve_bindings(&project, &serde_json::Map::new());
+
+        let root = std::env::temp_dir().join("citcat_test_no_data_source");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let single = root.join("single.html");
+        let folder = root.join("folder");
+
+        for input in [&project, &resolved] {
+            export_single_file(input, &single.to_string_lossy(), false, false).unwrap();
+            export_folder(input, &folder.to_string_lossy(), false, false).unwrap();
+
+            for file in [
+                single.clone(),
+                folder.join("index.html"),
+                folder.join("project.json"),
+            ] {
+                let text = fs::read_to_string(&file).unwrap();
+                for secret in ["FAKE-PASSWORD-123", "db.example.invalid", "private_customers"] {
+                    assert!(!text.contains(secret), "{secret} in {}", file.display());
+                }
+            }
+        }
+        // Only the exported copy loses it; the open project keeps its source.
+        assert!(project.data_source.is_some());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Text that ends the surrounding <script> block if written out raw.
+    const HOSTILE: &str = "</script><script>window.pwned=1</script><!--<script>";
+
+    fn hostile_project() -> Project {
+        use crate::model::{BindTransform, DataBinding, ObjectType, SceneObject};
+
+        let mut project = Project::new(&format!("</title>{}", HOSTILE), 640, 480, 30);
+        let mut text = SceneObject::new(ObjectType::Text, HOSTILE, 640, 480);
+        text.data_bindings
+            .push(DataBinding::new("content", "label", BindTransform::None));
+        project.scenes[0].objects.push(text);
+
+        // The value arrives from a data row, as in batch export.
+        let mut row = serde_json::Map::new();
+        row.insert("label".into(), HOSTILE.into());
+        crate::export::resolve_bindings(&project, &row)
+    }
+
+    fn script_var(html: &str, name: &str) -> serde_json::Value {
+        let prefix = format!("var {} = ", name);
+        let line = html
+            .lines()
+            .find_map(|l| l.trim().strip_prefix(&prefix))
+            .expect("variable line");
+        serde_json::from_str(line.strip_suffix(';').unwrap()).expect("valid JSON")
+    }
+
+    #[test]
+    fn test_single_file_data_cannot_close_script_or_title() {
+        let project = hostile_project();
+        let path = std::env::temp_dir().join("citcat_test_escape.html");
+        export_single_file(&project, &path.to_string_lossy(), false, false).unwrap();
+        let html = fs::read_to_string(&path).unwrap();
+        let _ = fs::remove_file(&path);
+
+        // Only the exporter's own two script blocks and one title.
+        assert_eq!(html.matches("<script").count(), 2);
+        assert_eq!(html.matches("</script").count(), 2);
+        assert_eq!(html.matches("</title").count(), 1);
+        // The project itself is unchanged once the browser reads it.
+        assert_eq!(
+            script_var(&html, "PROJECT"),
+            serde_json::to_value(&project).unwrap()
+        );
+    }
+
+    // `<` and `>` are not legal in Windows file names.
+    #[cfg(unix)]
+    #[test]
+    fn test_single_file_asset_path_cannot_close_script() {
+        use crate::model::{ObjectType, SceneObject};
+
+        let root = std::env::temp_dir().join("citcat_test_escape_assets");
+        let dir = root.join("a<");
+        fs::create_dir_all(&dir).unwrap();
+        let asset = dir.join("script>\n\"b.png");
+        fs::write(&asset, b"png").unwrap();
+        let asset_str = asset.to_string_lossy().to_string();
+
+        let mut project = Project::new("Assets", 640, 480, 30);
+        let mut image = SceneObject::new(ObjectType::Image, "img", 640, 480);
+        image.content = asset_str.clone();
+        project.scenes[0].objects.push(image);
+
+        let path = root.join("out.html");
+        export_single_file(&project, &path.to_string_lossy(), false, false).unwrap();
+        let html = fs::read_to_string(&path).unwrap();
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(html.matches("</script").count(), 2);
+        assert_eq!(
+            script_var(&html, "ASSETS")[&asset_str],
+            "data:image/png;base64,cG5n"
+        );
+    }
+
+    #[test]
+    fn test_folder_export_title_cannot_inject_markup() {
+        let dir = std::env::temp_dir().join("citcat_test_escape_folder");
+        export_folder(&hostile_project(), &dir.to_string_lossy(), true, false).unwrap();
+        let index = fs::read_to_string(dir.join("index.html")).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(index.matches("<script").count(), 2);
+        assert_eq!(index.matches("</script").count(), 2);
+        assert_eq!(index.matches("</title").count(), 1);
     }
 }
