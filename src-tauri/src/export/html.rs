@@ -76,6 +76,8 @@ pub fn export_single_file(
     let mut project_clone = project.clone();
     project_clone.export_settings.autoplay = autoplay;
     project_clone.export_settings.loop_playback = loop_playback;
+    // The player never reads it, and a connection string can hold a password.
+    project_clone.data_source = None;
 
     let project_json = script_json(&project_clone)?;
 
@@ -151,6 +153,8 @@ pub fn export_folder(
     let mut project_clone = project.clone();
     project_clone.export_settings.autoplay = autoplay;
     project_clone.export_settings.loop_playback = loop_playback;
+    // The player never reads it, and a connection string can hold a password.
+    project_clone.data_source = None;
 
     let asset_paths = collect_asset_paths(&project_clone);
     for path in &asset_paths {
@@ -268,6 +272,47 @@ mod tests {
         assert!(index.contains("engine.play()"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_exports_do_not_contain_the_data_source() {
+        use crate::model::{DataSource, DataSourceType};
+
+        let mut project = Project::new("Data source", 640, 480, 30);
+        project.data_source = Some(DataSource {
+            source_type: DataSourceType::Postgres,
+            connection: "postgres://demo:FAKE-PASSWORD-123@db.example.invalid/shop".into(),
+            table: "private_customers".into(),
+            preview_row: 0,
+        });
+        // Batch export hands the exporter a resolved copy of the project.
+        let resolved = crate::export::resolve_bindings(&project, &serde_json::Map::new());
+
+        let root = std::env::temp_dir().join("citcat_test_no_data_source");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let single = root.join("single.html");
+        let folder = root.join("folder");
+
+        for input in [&project, &resolved] {
+            export_single_file(input, &single.to_string_lossy(), false, false).unwrap();
+            export_folder(input, &folder.to_string_lossy(), false, false).unwrap();
+
+            for file in [
+                single.clone(),
+                folder.join("index.html"),
+                folder.join("project.json"),
+            ] {
+                let text = fs::read_to_string(&file).unwrap();
+                for secret in ["FAKE-PASSWORD-123", "db.example.invalid", "private_customers"] {
+                    assert!(!text.contains(secret), "{secret} in {}", file.display());
+                }
+            }
+        }
+        // Only the exported copy loses it; the open project keeps its source.
+        assert!(project.data_source.is_some());
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// Text that ends the surrounding <script> block if written out raw.
