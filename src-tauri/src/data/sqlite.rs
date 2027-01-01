@@ -123,6 +123,12 @@ impl DataConnector for SqliteConnector {
 mod tests {
     use super::*;
 
+    /// RUSTSEC-2026-0459 / CVE-2026-119375: the bundled SQLite must be 3.54.0+.
+    #[test]
+    fn test_bundled_sqlite_is_patched() {
+        assert!(rusqlite::version_number() >= 3_054_000, "{}", rusqlite::version());
+    }
+
     #[test]
     fn test_sqlite_connection_and_query() {
         let conn = Connection::open_in_memory().unwrap();
